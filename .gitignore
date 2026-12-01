@@ -1,0 +1,4 @@
+build/
+.pack/
+.eide.usr.ctx.json
+.vscode/.cortex-debug.*
