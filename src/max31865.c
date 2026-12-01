@@ -1,3 +1,21 @@
+/*
+ * max31865.c —— MAX31865 双线/三线 PT100 驱动
+ *
+ * 硬件连接（SPI1）：
+ *   PA5 = SCLK、PA6 = MISO（上拉）、PA7 = MOSI、PA4 = 片选（低有效）
+ *   参考电阻 RREF = 430 Ω（PT100），三线制时模块上的 3-Wire 跳线要短接。
+ *
+ * MAX31865 是一个“比例式”ADC：它把 Rrtd 和 RREF 的比值变成 15 位码值，
+ *   码值 = 32768 × Rrtd / RREF
+ * 所以阻值 = RREF × 码值 / 32768；再用 Callendar-Van Dusen 公式换成温度。
+ *
+ * 采样流程（非阻塞，三阶段状态机）：
+ *   IDLE    → 到时间后：清故障 + 开 VBIAS，进入 BIAS
+ *   BIAS    → 等 10 ms 让偏置建立，然后置 1SHOT 启动单次转换
+ *   CONVERT → 等 72 ms（覆盖 50/60 Hz 陷波的最长转换时间），
+ *             读 RTD 寄存器、判故障、换算温度、关偏置，回到 IDLE
+ */
+
 #include "max31865.h"
 
 #include "app_config.h"
@@ -20,10 +38,14 @@
 #define MAX31865_CONFIG_ONE_SHOT 0x20U
 #define MAX31865_CONFIG_VBIAS 0x80U
 
-/* FAULT STATUS 寄存器位。0x80/0x40 是 RTD 上下限阈值位，本代码用自身量程判断代替。 */
+/*
+ * FAULT STATUS 寄存器位。
+ * 0x80/0x40 是 RTD 上下限阈值位——部分兼容模块的阈值寄存器写不进去，
+ * 会一直锁存，所以本驱动只用“输入级故障”判无效，上下限用自身窗口判断。
+ */
 #define MAX31865_FAULT_RTD_HIGH 0x80U
 #define MAX31865_FAULT_RTD_LOW 0x40U
-#define MAX31865_FAULT_INPUT_MASK 0x3CU
+#define MAX31865_FAULT_INPUT_MASK 0x3CU /* REFIN± / RTDIN− / 过欠压 */
 
 /* 偏置建立 10 ms；单次转换最长 66 ms（60 Hz 陷波），留 72 ms 余量。 */
 #define MAX31865_BIAS_SETTLE_MS 10U
@@ -40,16 +62,17 @@
 #define PT100_CVD_B -5.775e-7f
 #define PT100_CVD_C -4.183e-12f
 
+/* 采样状态机的三个阶段。 */
 typedef enum {
-    MAX31865_PHASE_IDLE = 0,
-    MAX31865_PHASE_BIAS,
-    MAX31865_PHASE_CONVERT
+    MAX31865_PHASE_IDLE = 0, /* 空闲，等下一次采样时间 */
+    MAX31865_PHASE_BIAS,     /* 偏置建立中 */
+    MAX31865_PHASE_CONVERT   /* 转换中，等结果 */
 } Max31865Phase;
 
-static bool chip_present;
-static uint8_t config_base;
-static uint16_t low_code;
-static uint16_t high_code;
+static bool chip_present;   /* 初始化成功后置 true */
+static uint8_t config_base; /* 基础配置字（3 线 / 滤波），后面按位叠加 */
+static uint16_t low_code;   /* 量程下限对应的码值 */
+static uint16_t high_code;  /* 量程上限对应的码值 */
 
 static Max31865Phase phase;
 static uint32_t phase_started_ms;
@@ -61,6 +84,9 @@ static bool sample_ready;
 /* 片选线经过 10 kΩ 串阻，边沿较缓，两次字节之间留几微秒。 */
 #define MAX31865_CS_SETTLE_US 2U
 
+/* ---------- 寄存器读写（底层 SPI 事务） ---------- */
+
+/* 读一个 8 位寄存器：发地址（读操作地址最高位为 0），再发 0xFF 收回数据。 */
 static uint8_t max31865_read_register(uint8_t address)
 {
     uint8_t value;
@@ -74,6 +100,7 @@ static uint8_t max31865_read_register(uint8_t address)
     return value;
 }
 
+/* 连续读多个寄存器（芯片内部自动递增地址），用于一次读 RTD 的 MSB+LSB。 */
 static void max31865_read_registers(uint8_t address, uint8_t *buffer, uint8_t length)
 {
     board_spi1_select(true);
@@ -86,6 +113,7 @@ static void max31865_read_registers(uint8_t address, uint8_t *buffer, uint8_t le
     board_delay_us(MAX31865_CS_SETTLE_US);
 }
 
+/* 写一个 8 位寄存器：地址最高位置 1 表示写。 */
 static void max31865_write_register(uint8_t address, uint8_t value)
 {
     board_spi1_select(true);
@@ -96,6 +124,7 @@ static void max31865_write_register(uint8_t address, uint8_t value)
     board_delay_us(MAX31865_CS_SETTLE_US);
 }
 
+/* 写一个 16 位故障阈值（MSB 在前，芯片自动写到下一个地址）。 */
 static void max31865_write_threshold(uint8_t address, uint16_t code)
 {
     board_spi1_select(true);
@@ -107,7 +136,9 @@ static void max31865_write_threshold(uint8_t address, uint16_t code)
     board_delay_us(MAX31865_CS_SETTLE_US);
 }
 
-/* 正向 Callendar-Van Dusen：给定温度求阻值。 */
+/* ---------- 阻值 / 码值 / 温度换算 ---------- */
+
+/* 正向 Callendar-Van Dusen：给定温度求阻值（用来算量程对应的码值）。 */
 static float max31865_resistance_of_celsius(float celsius)
 {
     float squared = celsius * celsius;
@@ -161,6 +192,7 @@ static float max31865_celsius_of_resistance(float resistance)
     return celsius;
 }
 
+/*  float 温度 -> 0.1 °C 整数，并限幅到 int16 的安全范围。 */
 static int16_t max31865_tenths_of_celsius(float celsius)
 {
     int32_t tenths = (int32_t)(celsius * 10.0f + (celsius >= 0.0f ? 0.5f : -0.5f));
@@ -195,11 +227,9 @@ static void max31865_report_sample(uint16_t rtd_raw, const Max31865Sample *sampl
 }
 
 #if DEBUG_UART_ENABLE
-/*
- * 上板排查用的阻塞式探针：按指定 CONFIG 采一次样并打印结果。
- * cfg= 是转换结束后回读的配置字——bit5(1SHOT) 已自动清零说明转换确实跑完了，
- * 若仍是 0xB0 说明转换没完成，那就是时序问题而不是接线问题。
- */
+/* ---------- 上板排查用的探针（只在调试版本里编译） ---------- */
+
+/* 毫秒忙等，仅用于初始化阶段的探针。 */
 static void max31865_wait_ms(uint32_t milliseconds)
 {
     uint32_t started = board_millis();
@@ -208,6 +238,12 @@ static void max31865_wait_ms(uint32_t milliseconds)
     }
 }
 
+/*
+ * 按指定 CONFIG 采一次样并打印结果，用来区分“接线/模式问题”和“芯片问题”。
+ * cfg= 是转换结束后回读的配置字：
+ *   - 0x90 / 0x80：1SHOT 已自动清零，说明转换确实跑完了；
+ *   - 0xB0 / 0xA0：1SHOT 还在，说明转换没完成（时序问题）。
+ */
 static void max31865_probe(const char *label, uint8_t config)
 {
     uint8_t bytes[2];
@@ -245,6 +281,16 @@ static void max31865_probe(const char *label, uint8_t config)
 }
 #endif
 
+/* ---------- 对外接口 ---------- */
+
+/*
+ * 初始化：
+ *   1. 按配置拼出基础配置字（3 线 / 50 或 60 Hz 滤波）；
+ *   2. 写入并回读，回读一致才认为 SPI 通路正常；
+ *   3. 写入量程对应的上下限阈值；
+ *   4. （调试版）回读阈值、分别按 3 线/2 线各采一次样；
+ *   5. 清一次故障锁存，允许开始采样。
+ */
 bool max31865_init(void)
 {
     uint8_t readback;
@@ -316,6 +362,10 @@ bool max31865_init(void)
     return true;
 }
 
+/*
+ * 采样状态机，每轮主循环调用一次（非阻塞）。
+ * now_ms 用 board_millis() 的毫秒计数，比较时都用无符号差值，能自然处理回绕。
+ */
 void max31865_poll(uint32_t now_ms)
 {
     if (!chip_present) {
@@ -336,6 +386,7 @@ void max31865_poll(uint32_t now_ms)
 
     case MAX31865_PHASE_BIAS:
         if ((uint32_t)(now_ms - phase_started_ms) >= MAX31865_BIAS_SETTLE_MS) {
+            /* 偏置稳定后启动单次转换（1SHOT 转换完成会自动清零）。 */
             max31865_write_register(MAX31865_REG_CONFIG,
                                     (uint8_t)(config_base | MAX31865_CONFIG_VBIAS |
                                               MAX31865_CONFIG_ONE_SHOT));
@@ -398,11 +449,13 @@ void max31865_poll(uint32_t now_ms)
         break;
 
     default:
+        /* 状态异常时回到空闲，下一轮重新开始。 */
         phase = MAX31865_PHASE_IDLE;
         break;
     }
 }
 
+/* 取走一次采样结果：没有新结果返回 false；sample 传 0 表示只清标志。 */
 bool max31865_take_sample(Max31865Sample *sample)
 {
     if (!sample_ready) {

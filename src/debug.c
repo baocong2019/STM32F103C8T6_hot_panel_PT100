@@ -1,9 +1,18 @@
+/*
+ * debug.c —— 串口调试打印的实现
+ *
+ * 所有输出都走 board_usart1_write()，逐字节阻塞等待 TXE，
+ * 因此只能在主循环里调用；打印量不要太大，否则会拖慢界面刷新。
+ * 没有用 printf/sprintf，避免把 libc 的格式化代码链进来（省 Flash）。
+ */
+
 #include "debug.h"
 
 #include "board.h"
 
 #if DEBUG_UART_ENABLE
 
+/* 求字符串长度后交给 USART 发送（不用 strlen，省一次库调用）。 */
 static void debug_write(const char *text)
 {
     uint16_t length = 0U;
@@ -29,6 +38,7 @@ void debug_char(char character)
     board_usart1_write(&character, 1U);
 }
 
+/* 无符号十进制：先倒序取余，再反向输出。 */
 void debug_u32(uint32_t value)
 {
     char digits[10];
@@ -46,6 +56,9 @@ void debug_u32(uint32_t value)
     }
 }
 
+/*
+ * 有符号十进制：负数取绝对值时先 +1 再取反，避免 INT32_MIN 溢出。
+ */
 void debug_i32(int32_t value)
 {
     if (value < 0) {
@@ -56,6 +69,7 @@ void debug_i32(int32_t value)
     }
 }
 
+/* 固定位数十六进制，比如 debug_hex(0x0A, 2) 输出 "0A"。 */
 void debug_hex(uint32_t value, uint8_t digits)
 {
     static const char hex_digits[] = "0123456789ABCDEF";
@@ -66,6 +80,10 @@ void debug_hex(uint32_t value, uint8_t digits)
     }
 }
 
+/*
+ * 定点输出：scaled_value 是“实际值 × 10^decimals”，例如 123 表示 12.3（decimals=1）。
+ * 用来打印温度、占空比这类带一位小数的量。
+ */
 void debug_fixed(int32_t scaled_value, uint8_t decimals)
 {
     uint32_t divider = 1U;
